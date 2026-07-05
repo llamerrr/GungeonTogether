@@ -24,6 +24,7 @@ namespace GungeonTogether.Networking.Serialization
             { PacketType.WorldState, typeof(WorldStatePacket) },
             { PacketType.PlayerState, typeof(PlayerStatePacket) },
             { PacketType.LoadingState, typeof(LoadingStatePacket) },
+            { PacketType.LevelSync, typeof(LevelSyncPacket) },
         };
 
         public static INetworkPacket Create(PacketType type)

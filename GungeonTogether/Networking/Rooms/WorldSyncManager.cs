@@ -73,16 +73,8 @@ namespace GungeonTogether.Networking.Sync
         // Client applies the world state when packet arrives (handled in NetworkManager)
         public void ApplyWorldState(WorldStatePacket packet)
         {
-            if (LoadingSyncManager.Instance != null && LoadingSyncManager.Instance.IsClientLoading)
-            {
-                StartCoroutine(DelayedApply(packet));
-            }
-            else
-            {
-                ApplyNow(packet);
-            }
             // If we are loading, delay teleport until done
-            if (LoadingSyncManager.Instance.IsClientLoading)
+            if (LoadingSyncManager.Instance != null && LoadingSyncManager.Instance.IsClientLoading)
             {
                 Debug.Log("[WorldSync] Client is loading, delaying world state apply.");
                 StartCoroutine(DelayedApply(packet));
@@ -100,6 +92,10 @@ namespace GungeonTogether.Networking.Sync
 
         private void ApplyNow(WorldStatePacket packet)
         {
+            // Level changes are owned by LevelSyncManager - don't teleport while
+            // a level load is being applied or in progress.
+            if (LevelSyncManager.Instance.IsApplyingLevel || ETGReflectionHelper.IsLoadingLevel()) return;
+
             // If we need to change floor or foyer
             if (packet.IsFoyer)
             {

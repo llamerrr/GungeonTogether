@@ -58,13 +58,20 @@ namespace GungeonTogether.Networking
 
         public void UpdateRemotePlayer(ulong steamId, Vector2 position, float rotation, bool flipX = false)
         {
-            if (!_remotePlayers.ContainsKey(steamId))
+            RemotePlayerAvatar player;
+            _remotePlayers.TryGetValue(steamId, out player);
+
+            // Unity's overloaded null check also catches avatars destroyed by a
+            // scene change (e.g. foyer -> dungeon), so stale entries are dropped
+            // and the avatar is respawned instead of throwing on Apply().
+            if (player == null)
             {
+                _remotePlayers.Remove(steamId);
                 SpawnRemotePlayer(steamId, position, rotation);
+                _remotePlayers.TryGetValue(steamId, out player);
             }
 
-            RemotePlayerAvatar player;
-            if (_remotePlayers.TryGetValue(steamId, out player))
+            if (player != null)
             {
                 player.Apply(position, rotation, flipX);
             }

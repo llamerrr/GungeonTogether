@@ -35,6 +35,13 @@ namespace GungeonTogether.Core
                 PlayerSyncManager.Instance.gameObject.SetActive(true);
                 LoadingSyncManager.Instance.gameObject.SetActive(true);           
 
+                LevelSyncManager.Instance.gameObject.SetActive(true);
+                EnemySyncManager.Instance.gameObject.SetActive(true);
+
+                // Apply Harmony patches (host-authoritative enemy loading)
+                var harmony = new HarmonyLib.Harmony("com.llamerrr.gungeontogether");
+                EnemyPatches.Apply(harmony);
+
                 Logger.LogInfo("Gungeon Together ready.");
             }
             catch (System.Exception ex)

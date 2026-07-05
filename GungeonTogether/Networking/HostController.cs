@@ -126,6 +126,10 @@ namespace GungeonTogether.Networking
 
             // Now broadcast current world state to the new client
             SendCurrentWorldState(transportId);
+
+            // Send the authoritative level + dungeon seed so the client generates
+            // an identical dungeon and is forced onto the host's level.
+            Sync.LevelSyncManager.Instance.SendCurrentLevelTo(transportId);
         }
 
         private void SendCurrentWorldState(ulong targetId)

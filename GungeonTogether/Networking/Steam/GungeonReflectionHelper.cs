@@ -264,6 +264,105 @@ namespace GungeonTogether.Networking
             }
         }
 
+        // ---- Level / seed helpers ----
+
+        public static string GetCurrentSceneName()
+        {
+            return UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+        }
+
+        public static bool IsLoadingLevel()
+        {
+            var gm = GetGameManager();
+            if (gm == null) return false;
+            try
+            {
+                var prop = gm.GetType().GetProperty("IsLoadingLevel", BindingFlags.Public | BindingFlags.Instance);
+                if (prop != null) return (bool)prop.GetValue(gm, null);
+                var field = gm.GetType().GetField("IsLoadingLevel", BindingFlags.Public | BindingFlags.Instance);
+                if (field != null) return (bool)field.GetValue(gm);
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogWarning($"[ETGReflection] IsLoadingLevel check failed: {e.Message}");
+            }
+            return false;
+        }
+
+        public static int GetCurrentRunSeed()
+        {
+            var gm = GetGameManager();
+            if (gm == null) return 0;
+            try
+            {
+                var prop = gm.GetType().GetProperty("CurrentRunSeed", BindingFlags.Public | BindingFlags.Instance);
+                if (prop != null) return (int)prop.GetValue(gm, null);
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogWarning($"[ETGReflection] GetCurrentRunSeed failed: {e.Message}");
+            }
+            return 0;
+        }
+
+        public static void SetCurrentRunSeed(int seed)
+        {
+            var gm = GetGameManager();
+            try
+            {
+                if (gm != null)
+                {
+                    var prop = gm.GetType().GetProperty("CurrentRunSeed", BindingFlags.Public | BindingFlags.Instance);
+                    if (prop != null && prop.CanWrite)
+                    {
+                        prop.SetValue(gm, seed, null);
+                        UnityEngine.Debug.Log($"[ETGReflection] CurrentRunSeed set to {seed}");
+                        return;
+                    }
+                }
+
+                // Fallback: seed the game's RNG directly so dungeon generation is deterministic
+                var braveRandomType = _gameAssembly != null ? _gameAssembly.GetType("BraveRandom") : null;
+                var init = braveRandomType != null
+                    ? braveRandomType.GetMethod("InitializeWithSeed", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(int) }, null)
+                    : null;
+                if (init != null)
+                {
+                    init.Invoke(null, new object[] { seed });
+                    UnityEngine.Debug.Log($"[ETGReflection] BraveRandom seeded with {seed}");
+                }
+                else
+                {
+                    UnityEngine.Debug.LogWarning("[ETGReflection] Could not set run seed (no CurrentRunSeed property or BraveRandom.InitializeWithSeed)");
+                }
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogError($"[ETGReflection] SetCurrentRunSeed({seed}) failed: {e.Message}");
+            }
+        }
+
+        public static bool LoadLevelByName(string sceneName)
+        {
+            var gm = GetGameManager();
+            if (gm == null || string.IsNullOrEmpty(sceneName)) return false;
+            try
+            {
+                var method = gm.GetType().GetMethod("LoadCustomLevel", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
+                if (method != null)
+                {
+                    method.Invoke(gm, new object[] { sceneName });
+                    return true;
+                }
+                UnityEngine.Debug.LogWarning("[ETGReflection] LoadCustomLevel(string) not found on GameManager");
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogError($"[ETGReflection] LoadLevelByName({sceneName}) failed: {e.Message}");
+            }
+            return false;
+        }
+
         // ---- Enemies ----
 
         public static object GetCurrentRoomHandler()

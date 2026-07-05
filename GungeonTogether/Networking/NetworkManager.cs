@@ -30,7 +30,7 @@ namespace GungeonTogether.Networking
         private SteamP2PManager _p2p;
         private SteamLobbyManager _lobby;
 
-        public const int ProtocolVersion = 1;
+        public const int ProtocolVersion = 2;
 
         public void Initialise()
         {
@@ -78,6 +78,11 @@ namespace GungeonTogether.Networking
             Host.StartSession();
             
             CurrentRole = Host;
+
+            // Make sure this session has a deterministic dungeon seed that
+            // can be shared with clients so they generate identical floors.
+            LevelSyncManager.Instance.EnsureHostSeed();
+
             Debug.Log("Started Hosting.");
         }
 
@@ -122,7 +127,7 @@ namespace GungeonTogether.Networking
             }
             catch (Exception e)
             {
-                Debug.LogError($"Error handling packet from {senderId}: {e.Message}");
+                Debug.LogError($"Error handling packet from {senderId}: {e}");
             }
         }
 
@@ -189,37 +194,15 @@ namespace GungeonTogether.Networking
                     break;
 
                 case PacketType.EnemySpawn:
-                    var spawn = (EnemySpawnPacket)packet;
-                    // Client: spawn enemy prefab
-                    GameObject enemyPrefab = Resources.Load<GameObject>(spawn.PrefabName); // or use a prefab registry
-                    if (enemyPrefab != null)
-                    {
-                        GameObject enemyGO = UnityEngine.Object.Instantiate(enemyPrefab, spawn.Position, Quaternion.Euler(0, 0, spawn.Rotation));
-                        // Set health via reflection or component
-                        // Store in NetworkEntityManager for future updates
-                        NetworkEntityManager.Instance.AddRemote(spawn.EnemyId, enemyGO);
-                    }
+                    if (IsClient) EnemySyncManager.Instance.SpawnRemoteEnemy((EnemySpawnPacket)packet);
                     break;
 
                 case PacketType.EnemyState:
-                    var state = (EnemyStatePacket)packet;
-                    var remoteGO = NetworkEntityManager.Instance.GetRemote(state.EnemyId);
-                    if (remoteGO != null)
-                    {
-                        remoteGO.transform.position = state.Position;
-                        remoteGO.transform.rotation = Quaternion.Euler(0, 0, state.Rotation);
-                        // Update health and AI state via reflection on the remote enemy component
-                        var enemyComp = remoteGO.GetComponent<AIActor>();
-                        if (enemyComp != null)
-                        {
-                            // Set health property
-                        }
-                    }
+                    if (IsClient) EnemySyncManager.Instance.ApplyEnemyState((EnemyStatePacket)packet);
                     break;
 
                 case PacketType.EnemyDeath:
-                    var death = (EnemyDeathPacket)packet;
-                    NetworkEntityManager.Instance.RemoveRemote(death.EnemyId);
+                    if (IsClient) EnemySyncManager.Instance.HandleEnemyDeath((EnemyDeathPacket)packet);
                     break;
                 case PacketType.WorldState:
                     if (IsClient)
@@ -236,6 +219,14 @@ namespace GungeonTogether.Networking
                 case PacketType.LoadingState:
                     var load = (LoadingStatePacket)packet;
                     if (IsClient) LoadingSyncManager.Instance.ApplyLoadingState(load.IsLoading);
+                    break;
+                case PacketType.LevelSync:
+                    if (IsClient)
+                    {
+                        var levelSync = (LevelSyncPacket)packet;
+                        Debug.Log($"[Client] Received LevelSyncPacket: scene={levelSync.SceneName}, seed={levelSync.Seed}, foyer={levelSync.IsFoyer}");
+                        LevelSyncManager.Instance.ApplyLevelSync(levelSync);
+                    }
                     break;
             }
         }
