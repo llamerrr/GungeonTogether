@@ -35,9 +35,63 @@ namespace GungeonTogether.Networking.Sync
         private float _nextStateSendTime;
         private string _lastScene = "";
 
+        // Client: spawn packets that arrived while we were still loading the host's
+        // level. They are spawned once we are actually in the right scene.
+        private struct PendingSpawn
+        {
+            public EnemySpawnPacket Packet;
+            public float QueuedAt;
+        }
+        private readonly List<PendingSpawn> _pendingSpawns = new List<PendingSpawn>();
+        private const int MaxPendingSpawns = 256;
+
+        // Client: damage dealt to puppet enemies, batched and sent to the host.
+        private readonly Dictionary<int, float> _damageBuffer = new Dictionary<int, float>();
+        private float _nextDamageFlush;
+        private const float DamageFlushInterval = 0.05f;
+        private const float MaxRemoteDamagePerPacket = 2000f;
+        private const float PendingSpawnMaxAge = 30f;
+
+        /// <summary>
+        /// Drops tracking state when the active scene changes (old references die
+        /// with the old scene). Safe to call often; it is a no-op unless the scene
+        /// name actually changed.
+        /// </summary>
+        private void CheckSceneChange()
+        {
+            string scene = ETGReflectionHelper.GetCurrentSceneName();
+            if (scene == _lastScene) return;
+
+            _lastScene = scene;
+            _hostEnemies.Clear();
+            _hostEnemyIds.Clear();
+            NetworkEntityManager.Instance.Clear();
+            EnemyBulletSync.Instance.OnSceneChanged();
+        }
+
+        /// <summary>Clears everything (call on connect / disconnect).</summary>
+        public void ResetState()
+        {
+            _hostEnemies.Clear();
+            _hostEnemyIds.Clear();
+            _removedIds.Clear();
+            _pendingSpawns.Clear();
+            _damageBuffer.Clear();
+            _lastScene = "";
+            NetworkEntityManager.Instance.ResetSession();
+        }
+
         // Host-side: live tracked enemies (id -> actor)
         private readonly Dictionary<int, AIActor> _hostEnemies = new Dictionary<int, AIActor>();
+        private readonly Dictionary<AIActor, int> _hostEnemyIds = new Dictionary<AIActor, int>();
         private readonly List<int> _removedIds = new List<int>();
+
+        /// <summary>Host: the network ID of a tracked enemy (used by bullet sync).</summary>
+        public bool TryGetHostEnemyId(AIActor actor, out int id)
+        {
+            id = 0;
+            return actor != null && _hostEnemyIds.TryGetValue(actor, out id);
+        }
 
         // ------------------------------------------------------------------
         // Host
@@ -48,11 +102,15 @@ namespace GungeonTogether.Networking.Sync
         {
             if (actor == null || !NetworkManager.Instance.IsHost) return;
 
-            foreach (var kv in _hostEnemies)
-                if (ReferenceEquals(kv.Value, actor)) return; // already tracked
+            // An enemy can start before our first Update on a new scene; make sure
+            // the scene-change clear happens BEFORE we register it, not after.
+            CheckSceneChange();
+
+            if (_hostEnemyIds.ContainsKey(actor)) return; // already tracked
 
             int id = NetworkEntityManager.Instance.AssignId(actor);
             _hostEnemies[id] = actor;
+            _hostEnemyIds[actor] = id;
 
             var packet = new EnemySpawnPacket
             {
@@ -68,13 +126,12 @@ namespace GungeonTogether.Networking.Sync
 
         private void Update()
         {
-            // Reset tracking whenever the scene changes (old references die with it).
-            string scene = ETGReflectionHelper.GetCurrentSceneName();
-            if (scene != _lastScene)
+            CheckSceneChange();
+
+            if (NetworkManager.Instance.IsClient)
             {
-                _lastScene = scene;
-                _hostEnemies.Clear();
-                if (NetworkManager.Instance.IsClient) NetworkEntityManager.Instance.Clear();
+                FlushPendingSpawns();
+                FlushDamageToHost();
             }
 
             if (!NetworkManager.Instance.IsHost || _hostEnemies.Count == 0) return;
@@ -104,6 +161,9 @@ namespace GungeonTogether.Networking.Sync
 
             foreach (int id in _removedIds)
             {
+                AIActor removed;
+                // ReferenceEquals: a destroyed Unity object == null, but is still a valid dictionary key.
+                if (_hostEnemies.TryGetValue(id, out removed) && !ReferenceEquals(removed, null)) _hostEnemyIds.Remove(removed);
                 _hostEnemies.Remove(id);
                 NetworkManager.Instance.Host?.Broadcast(new EnemyDeathPacket { EnemyId = id }, reliable: true);
                 Debug.Log($"[EnemySync] Host enemy {id} died/removed");
@@ -115,6 +175,37 @@ namespace GungeonTogether.Networking.Sync
         // ------------------------------------------------------------------
 
         public void SpawnRemoteEnemy(EnemySpawnPacket packet)
+        {
+            CheckSceneChange();
+
+            // Don't spawn into a scene that is about to be replaced; hold the packet
+            // until the client is actually on the host's level.
+            if (!LevelSyncManager.Instance.IsReadyForEntities)
+            {
+                if (_pendingSpawns.Count < MaxPendingSpawns)
+                    _pendingSpawns.Add(new PendingSpawn { Packet = packet, QueuedAt = Time.realtimeSinceStartup });
+                return;
+            }
+
+            SpawnRemoteEnemyNow(packet);
+        }
+
+        private void FlushPendingSpawns()
+        {
+            if (_pendingSpawns.Count == 0) return;
+            if (!LevelSyncManager.Instance.IsReadyForEntities) return;
+
+            float now = Time.realtimeSinceStartup;
+            for (int i = 0; i < _pendingSpawns.Count; i++)
+            {
+                var pending = _pendingSpawns[i];
+                if (now - pending.QueuedAt > PendingSpawnMaxAge) continue; // stale: host has likely moved on
+                SpawnRemoteEnemyNow(pending.Packet);
+            }
+            _pendingSpawns.Clear();
+        }
+
+        private void SpawnRemoteEnemyNow(EnemySpawnPacket packet)
         {
             if (NetworkEntityManager.Instance.GetRemote(packet.EnemyId) != null) return;
 
@@ -173,6 +264,11 @@ namespace GungeonTogether.Networking.Sync
             var go = NetworkEntityManager.Instance.GetRemote(packet.EnemyId);
             if (go == null) return;
 
+            // Mirror the host's health so health bars/boss bars on the client are right.
+            var hh = go.GetComponent<HealthHaver>();
+            if (hh != null && packet.Health > 0 && !hh.IsDead)
+                hh.ForceSetCurrentHealth(packet.Health);
+
             var marker = go.GetComponent<RemoteEnemyMarker>();
             if (marker != null)
             {
@@ -185,8 +281,51 @@ namespace GungeonTogether.Networking.Sync
             }
         }
 
+        // ------------------------------------------------------------------
+        // Client -> host damage
+        // ------------------------------------------------------------------
+
+        /// <summary>Client: remember damage dealt to a puppet; sent in small batches.</summary>
+        public void QueueDamageToHost(int enemyId, float damage)
+        {
+            float total;
+            _damageBuffer.TryGetValue(enemyId, out total);
+            _damageBuffer[enemyId] = total + damage;
+        }
+
+        private void FlushDamageToHost()
+        {
+            if (_damageBuffer.Count == 0) return;
+            if (Time.realtimeSinceStartup < _nextDamageFlush) return;
+            _nextDamageFlush = Time.realtimeSinceStartup + DamageFlushInterval;
+
+            var client = NetworkManager.Instance.Client;
+            if (client != null && client.IsConnected)
+            {
+                foreach (var kv in _damageBuffer)
+                    client.SendPacket(0, new EnemyDamagePacket { EnemyId = kv.Key, Damage = kv.Value }, true);
+            }
+            _damageBuffer.Clear();
+        }
+
+        /// <summary>Host: a client's bullets hit enemy <c>EnemyId</c>; apply it to the real enemy.</summary>
+        public void ApplyRemoteEnemyDamage(EnemyDamagePacket packet)
+        {
+            AIActor actor;
+            if (!_hostEnemies.TryGetValue(packet.EnemyId, out actor)) return;
+            if (actor == null || actor.healthHaver == null || actor.healthHaver.IsDead) return;
+
+            float damage = Mathf.Clamp(packet.Damage, 0f, MaxRemoteDamagePerPacket);
+            if (damage <= 0f) return;
+
+            actor.healthHaver.ApplyDamage(
+                damage, Vector2.zero, "Coop Partner",
+                CoreDamageTypes.None, DamageCategory.Normal, false, null, false);
+        }
+
         public void HandleEnemyDeath(EnemyDeathPacket packet)
         {
+            _pendingSpawns.RemoveAll(p => p.Packet.EnemyId == packet.EnemyId);
             NetworkEntityManager.Instance.RemoveRemote(packet.EnemyId);
         }
     }

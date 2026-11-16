@@ -60,6 +60,11 @@
       <HintPath>Libs\UnityEngine.IMGUIModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <!-- FontStyle / TextAnchor (used by the elevator-vote overlay's GUIStyle) live here -->
+    <Reference Include="UnityEngine.TextRenderingModule" Condition="Exists('Libs\\UnityEngine.TextRenderingModule.dll')">
+      <HintPath>Libs\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine.UIModule" Condition="Exists('Libs\\UnityEngine.UIModule.dll')">
       <HintPath>Libs\UnityEngine.UIModule.dll</HintPath>
       <Private>false</Private>

@@ -18,5 +18,12 @@ namespace GungeonTogether.Networking.Enums
         PlayerState = 13,
         LoadingState = 14,
         LevelSync = 15,
+        PlayerDamage = 16,
+        EnemyDamage = 17,
+        EnemyBullets = 18,
+        LevelFingerprint = 19,
+        ElevatorReady = 20,
+        ElevatorStatus = 21,
+        ProfileChunk = 22,
     }
 }

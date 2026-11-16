@@ -25,6 +25,13 @@ namespace GungeonTogether.Networking.Serialization
             { PacketType.PlayerState, typeof(PlayerStatePacket) },
             { PacketType.LoadingState, typeof(LoadingStatePacket) },
             { PacketType.LevelSync, typeof(LevelSyncPacket) },
+            { PacketType.PlayerDamage, typeof(PlayerDamagePacket) },
+            { PacketType.EnemyDamage, typeof(EnemyDamagePacket) },
+            { PacketType.LevelFingerprint, typeof(LevelFingerprintPacket) },
+            { PacketType.ElevatorReady, typeof(ElevatorReadyPacket) },
+            { PacketType.ElevatorStatus, typeof(ElevatorStatusPacket) },
+            { PacketType.ProfileChunk, typeof(ProfileChunkPacket) },
+            { PacketType.EnemyBullets, typeof(EnemyBulletsPacket) },
         };
 
         public static INetworkPacket Create(PacketType type)

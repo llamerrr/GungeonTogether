@@ -30,7 +30,16 @@ namespace GungeonTogether.Networking
         private SteamP2PManager _p2p;
         private SteamLobbyManager _lobby;
 
-        public const int ProtocolVersion = 2;
+        // v9: adds ProfileChunk (host progression sync for matching floors).
+        // v8: adds ElevatorReady / ElevatorStatus (everyone-in-the-elevator vote).
+        // v7: adds LevelFingerprint (floor match check).
+        // v6: position packets carry character/animation/level; level sync only announces real levels.
+        // v5: adds EnemyBullets (host -> client enemy fire visuals).
+        // v4: adds PlayerDamage / EnemyDamage packets and host-side co-op partner.
+        // v3: PlayerState is now "each peer sends its own vitals" (no longer applied to the
+        // local player), WorldState no longer carries per-step movement, and rejected
+        // connections are reported to the client. Old builds must not mix with this one.
+        public const int ProtocolVersion = 9;
 
         public void Initialise()
         {
@@ -69,6 +78,7 @@ namespace GungeonTogether.Networking
         public void StartHosting()
         {
             if (CurrentRole != null) Shutdown();
+            ResetSessionState();
 
             IsHost = true;
             IsClient = false;
@@ -89,11 +99,13 @@ namespace GungeonTogether.Networking
         public void ConnectTo(ulong hostId)
         {
             if (CurrentRole != null) Shutdown();
+            ResetSessionState();
 
             IsHost = false;
             IsClient = true;
 
             Client = new ClientController();
+            Client.OnConnectionFailed += HandleClientConnectionFailed;
             Client.Initialise();
             Client.Connect(hostId);
 
@@ -103,12 +115,40 @@ namespace GungeonTogether.Networking
 
         public void Shutdown()
         {
+            bool hadSession = CurrentRole != null;
+
             CurrentRole?.Shutdown();
             CurrentRole = null;
             Host = null;
             Client = null;
             IsHost = false;
             IsClient = false;
+
+            // Leaving "client mode" matters: while IsClient is true, EnemyPatches
+            // destroys every locally spawned enemy. Clean up everything the
+            // session owned so solo play afterwards is unaffected.
+            if (hadSession) ResetSessionState();
+        }
+
+        private void HandleClientConnectionFailed(string reason)
+        {
+            Debug.LogWarning($"[NetworkManager] Could not join session: {reason}");
+            Shutdown();
+        }
+
+        /// <summary>Drops all per-session state (avatars, synced stats, entities, level/world sync).</summary>
+        private void ResetSessionState()
+        {
+            CoopBridge.Instance.ResetState();
+            LevelCheckManager.Instance.ResetState();
+            ElevatorVoteManager.Instance.ResetState();
+            ProfileSyncManager.Instance.ResetState();
+            EnemyBulletSync.Instance.ResetState();
+            PlayerManager.Instance.ClearAll();
+            PlayerSyncManager.Instance.ClearAll();
+            EnemySyncManager.Instance.ResetState();
+            WorldSyncManager.Instance.ResetState();
+            LevelSyncManager.Instance.ResetState();
         }
 
         private void HandlePacket(ulong senderId, byte[] data)
@@ -150,27 +190,34 @@ namespace GungeonTogether.Networking
                         Client.HandleConnectionAccepted(senderId, (ConnectionAcceptedPacket)packet);
                     }
                     break;
-                case PacketType.ConnectionRejected:
-                    if (IsClient)
-                    {
-                        Client.HandleConnectionRejected(senderId, (ConnectionRejectedPacket)packet);
-                    }
-                    break;
-
+                
                 case PacketType.PlayerPosition:
                     var posPacket = (PlayerPositionPacket)packet;
                     if (IsClient && posPacket.PlayerId != SteamReflectionHelper.GetLocalSteamId())
                     {
-                        PlayerManager.Instance.UpdateRemotePlayer(posPacket.PlayerId, posPacket.Position, posPacket.Rotation, posPacket.FlipX);
+                        PlayerManager.Instance.ReceivePosition(posPacket);
                     }
                     else if (IsHost)
                     {
                         Host.HandlePlayerPosition(senderId, posPacket);
                     }
                     break;
+                case PacketType.ConnectionRejected:
+                    if (IsClient && Client != null)
+                    {
+                        Client.HandleConnectionRejected(senderId, (ConnectionRejectedPacket)packet);
+                    }
+                    break;
                 case PacketType.Disconnect:
                     if (IsHost)
+                    {
                         Host.HandleClientDisconnect(senderId);
+                    }
+                    else if (IsClient && Client != null && senderId == Client.HostId)
+                    {
+                        Debug.Log("[NetworkManager] Host ended the session.");
+                        Shutdown();
+                    }
                     break;
                 case PacketType.PlayerJoin:
                     var joinPacket = (PlayerJoinPacket)packet;
@@ -185,6 +232,7 @@ namespace GungeonTogether.Networking
                     if (IsClient)
                     {
                         PlayerManager.Instance.RemoveRemotePlayer(leavePacket.PlayerId);
+                        PlayerSyncManager.Instance.ClearRemote(leavePacket.PlayerId);
                     }
                     else if (IsHost)
                     {
@@ -193,10 +241,10 @@ namespace GungeonTogether.Networking
                     }
                     break;
                 case PacketType.RoomChange:
-                    var roomChange = (RoomChangePacket)packet;
-                    // Client: clear old remote entities and prepare for new room
-                    NetworkEntityManager.Instance.Clear();
-                    // Possibly also call LoadRoom on client (but we'll rely on enemy spawns)
+                    // Informational only. Do NOT clear puppet enemies here: the host's
+                    // EnemySpawn packets for the new room can arrive before this packet,
+                    // and clearing would destroy them. Puppets are cleaned up on scene
+                    // change (EnemySyncManager) and on EnemyDeath packets.
                     break;
 
                 case PacketType.EnemySpawn:
@@ -218,9 +266,31 @@ namespace GungeonTogether.Networking
                         WorldSyncManager.Instance.ApplyWorldState(world);
                     }
                     break;
+                case PacketType.EnemyBullets:
+                    if (IsClient) EnemyBulletSync.Instance.HandleBullets((EnemyBulletsPacket)packet);
+                    break;
+                case PacketType.ProfileChunk:
+                    if (IsClient) ProfileSyncManager.Instance.OnChunk((ProfileChunkPacket)packet);
+                    break;
+                case PacketType.ElevatorReady:
+                    if (IsHost) Host.HandleElevatorReady(senderId, (ElevatorReadyPacket)packet);
+                    break;
+                case PacketType.ElevatorStatus:
+                    if (IsClient) ElevatorVoteManager.Instance.OnStatus((ElevatorStatusPacket)packet);
+                    break;
+                case PacketType.LevelFingerprint:
+                    LevelCheckManager.Instance.OnPeerFingerprint((LevelFingerprintPacket)packet);
+                    break;
+                case PacketType.PlayerDamage:
+                    if (IsClient) CoopBridge.ApplyDamageFromHost((PlayerDamagePacket)packet);
+                    break;
+                case PacketType.EnemyDamage:
+                    if (IsHost) Host.HandleEnemyDamage(senderId, (EnemyDamagePacket)packet);
+                    break;
                 case PacketType.PlayerState:
                     var playerState = (PlayerStatePacket)packet;
                     if (IsClient) PlayerSyncManager.Instance.ApplyPlayerState(playerState);
+                    else if (IsHost) Host.HandlePlayerState(senderId, playerState);
                     break;
                 case PacketType.LoadingState:
                     var load = (LoadingStatePacket)packet;

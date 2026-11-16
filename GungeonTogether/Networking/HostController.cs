@@ -15,7 +15,7 @@ namespace GungeonTogether.Networking
         private Dictionary<ulong, ulong> _clientPlayerIds = new Dictionary<ulong, ulong>();
         private SteamP2PManager _p2p;
         private float _nextPositionSendTime;
-        private const float PositionSendInterval = 0.25f;
+        private const float PositionSendInterval = 0.05f; // 20 Hz
 
         public void Initialise()
         {
@@ -51,9 +51,13 @@ namespace GungeonTogether.Networking
                 _p2p.OnP2PSessionFailed -= HandleP2PSessionFailed;
             }
 
-            foreach (var client in _connectedClients)
+            // Tell clients the session is over so they leave "client mode"
+            // (which suppresses local enemy spawning) instead of hanging forever.
+            if (_p2p != null && _connectedClients.Count > 0)
             {
-                // Send disconnect packet
+                byte[] data = Serialization.PacketSerializer.Serialize(new DisconnectPacket());
+                foreach (var client in _connectedClients)
+                    _p2p.SendPacket(client, data, true);
             }
             _connectedClients.Clear();
             _clientPlayerIds.Clear();
@@ -124,12 +128,33 @@ namespace GungeonTogether.Networking
             };
             SendPacket(transportId, accept, reliable: true);
 
+            // Tell the new client the host player exists (spawns its avatar immediately
+            // instead of waiting for the first position packet).
+            SendHostPlayerJoin(transportId);
+
+            // So both of us generate identical floors: share the host's progression.
+            Sync.ProfileSyncManager.Instance.HostSendTo(transportId);
+
             // Now broadcast current world state to the new client
             SendCurrentWorldState(transportId);
 
             // Send the authoritative level + dungeon seed so the client generates
             // an identical dungeon and is forced onto the host's level.
             Sync.LevelSyncManager.Instance.SendCurrentLevelTo(transportId);
+        }
+
+        private void SendHostPlayerJoin(ulong targetId)
+        {
+            ulong hostId = SteamReflectionHelper.GetLocalSteamId();
+            if (hostId == 0) return;
+
+            Vector3 pos = ETGReflectionHelper.GetPlayerPosition();
+            SendPacket(targetId, new PlayerJoinPacket
+            {
+                PlayerId = hostId,
+                Position = new Vector2(pos.x, pos.y),
+                Rotation = ETGReflectionHelper.GetPlayerRotation()
+            }, reliable: true);
         }
 
         private void SendCurrentWorldState(ulong targetId)
@@ -173,10 +198,58 @@ namespace GungeonTogether.Networking
                 return;
             }
 
-            Debug.Log($"[Host] Position from {playerId}: ({packet.Position.x:0.00}, {packet.Position.y:0.00})");
-            PlayerManager.Instance.UpdateRemotePlayer(playerId, packet.Position, packet.Rotation, packet.FlipX);
+            // Trust the handshake, not the packet, for who this is (also fixes the relayed id).
+            packet.PlayerId = playerId;
+            PlayerManager.Instance.ReceivePosition(packet);
 
             // Relay this player's position to every other connected client.
+            Broadcast(packet, senderId, reliable: false);
+        }
+
+        /// <summary>Steam IDs of every client that completed the handshake.</summary>
+        public List<ulong> ConnectedPlayerIds()
+        {
+            var ids = new List<ulong>();
+            foreach (ulong transportId in _connectedClients)
+            {
+                ulong playerId;
+                if (!_clientPlayerIds.TryGetValue(transportId, out playerId) || playerId == 0) playerId = transportId;
+                ids.Add(playerId);
+            }
+            return ids;
+        }
+
+        /// <summary>A client reports entering/leaving the elevator.</summary>
+        public void HandleElevatorReady(ulong senderId, ElevatorReadyPacket packet)
+        {
+            if (!_connectedClients.Contains(senderId)) return;
+
+            ulong playerId;
+            if (!_clientPlayerIds.TryGetValue(senderId, out playerId) || playerId == 0) playerId = senderId;
+            Sync.ElevatorVoteManager.Instance.OnReadyPacket(playerId, packet);
+        }
+
+        /// <summary>Number of clients that completed the handshake.</summary>
+        public int ConnectedClientCount { get { return _connectedClients.Count; } }
+
+        /// <summary>A client reports damage its bullets dealt to a puppet enemy.</summary>
+        public void HandleEnemyDamage(ulong senderId, EnemyDamagePacket packet)
+        {
+            if (!_connectedClients.Contains(senderId)) return;
+            Sync.EnemySyncManager.Instance.ApplyRemoteEnemyDamage(packet);
+        }
+
+        /// <summary>A client sent us its vitals: store them and relay to the other clients.</summary>
+        public void HandlePlayerState(ulong senderId, PlayerStatePacket packet)
+        {
+            if (!_connectedClients.Contains(senderId)) return;
+
+            // Trust the handshake, not the packet, for who this player is.
+            ulong playerId;
+            if (!_clientPlayerIds.TryGetValue(senderId, out playerId) || playerId == 0) playerId = senderId;
+            packet.PlayerId = playerId;
+
+            Sync.PlayerSyncManager.Instance.ApplyPlayerState(packet);
             Broadcast(packet, senderId, reliable: false);
         }
 
@@ -202,11 +275,18 @@ namespace GungeonTogether.Networking
         }
         public void HandleClientDisconnect(ulong clientId)
         {
-            if (_connectedClients.Remove(clientId))
-            {
-                _clientPlayerIds.Remove(clientId);
-                Debug.Log($"Client {clientId} disconnected.");
-            }
+            if (!_connectedClients.Remove(clientId)) return;
+
+            ulong playerId;
+            if (!_clientPlayerIds.TryGetValue(clientId, out playerId) || playerId == 0) playerId = clientId;
+            _clientPlayerIds.Remove(clientId);
+
+            // Remove their avatar/state here and tell everyone else.
+            PlayerManager.Instance.RemoveRemotePlayer(playerId);
+            Sync.PlayerSyncManager.Instance.ClearRemote(playerId);
+            Broadcast(new PlayerLeavePacket { PlayerId = playerId }, 0, reliable: true);
+
+            Debug.Log($"Client {clientId} disconnected.");
         }
     }
 

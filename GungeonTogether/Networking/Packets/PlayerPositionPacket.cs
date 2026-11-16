@@ -19,6 +19,13 @@ namespace GungeonTogether.Networking.Packets
         public int SpriteId;
         public bool FlipX;
 
+        /// <summary>Resource name of the sender's character prefab, e.g. "PlayerConvict".</summary>
+        public string CharacterPrefab = "";
+        /// <summary>Name of the sender's current body animation clip, e.g. "run_south".</summary>
+        public string AnimationClip = "";
+        /// <summary>GungeonLevels.LevelId of the sender's level (0 = not in a stable level).</summary>
+        public int LevelId;
+
         public void Serialize(BinaryWriter writer)
         {
             writer.Write(PlayerId);
@@ -32,6 +39,9 @@ namespace GungeonTogether.Networking.Packets
             writer.Write(AnimationState);
             writer.Write(SpriteId);
             writer.Write(FlipX);
+            writer.Write(CharacterPrefab ?? "");
+            writer.Write(AnimationClip ?? "");
+            writer.Write(LevelId);
         }
 
         public void Deserialize(BinaryReader reader)
@@ -45,6 +55,9 @@ namespace GungeonTogether.Networking.Packets
             AnimationState = reader.ReadInt32();
             SpriteId = reader.ReadInt32();
             FlipX = reader.ReadBoolean();
+            CharacterPrefab = reader.ReadString();
+            AnimationClip = reader.ReadString();
+            LevelId = reader.ReadInt32();
         }
     }
 }

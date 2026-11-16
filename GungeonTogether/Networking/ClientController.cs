@@ -1,3 +1,4 @@
+using System;
 using GungeonTogether.Networking.Interfaces;
 using GungeonTogether.Networking.Steam;
 using GungeonTogether.Networking.Packets;
@@ -13,8 +14,18 @@ namespace GungeonTogether.Networking
         private SteamP2PManager _p2p;
         public bool IsConnected { get; private set; }
 
+        /// <summary>Steam ID of the host this client is (or was) connecting to.</summary>
+        public ulong HostId { get { return _hostId; } }
+
+        /// <summary>Raised once when connecting fails (rejected, timed out, protocol mismatch).</summary>
+        public event Action<string> OnConnectionFailed;
+
+        private const float ConnectTimeout = 15f;
+        private float _connectStartTime;
+        private bool _failed;
+
         private float _nextPositionSendTime;
-        private const float PositionSendInterval = 0.25f;
+        private const float PositionSendInterval = 0.05f; // 20 Hz
 
         public void Initialise()
         {
@@ -31,12 +42,20 @@ namespace GungeonTogether.Networking
             _hostId = hostId;
             IsConnected = false;
             _connectPending = true;
+            _failed = false;
             _connectRetryTimer = 0f;
+            _connectStartTime = Time.realtimeSinceStartup;
             Debug.Log($"[Client] Connect called to {hostId}, sending initial connection request...");
         }
 
         public void Update()
         {
+            if (_connectPending && Time.realtimeSinceStartup - _connectStartTime > ConnectTimeout)
+            {
+                Fail($"Timed out after {ConnectTimeout:0}s waiting for host {_hostId} to accept the connection");
+                return;
+            }
+
             if (_connectPending && Time.realtimeSinceStartup >= _connectRetryTimer)
             {
                 _connectRetryTimer = Time.realtimeSinceStartup + ConnectRetryInterval;
@@ -68,8 +87,7 @@ namespace GungeonTogether.Networking
 
             if (packet.ProtocolVersion != NetworkManager.ProtocolVersion)
             {
-                Debug.LogWarning($"[Client] Protocol mismatch. Host={packet.ProtocolVersion} Local={NetworkManager.ProtocolVersion}");
-                Disconnect();
+                Fail($"Protocol mismatch. Host={packet.ProtocolVersion} Local={NetworkManager.ProtocolVersion}");
                 return;
             }
 
@@ -79,17 +97,23 @@ namespace GungeonTogether.Networking
             Debug.Log($"[Client] Connection accepted by host {senderId}.");
         }
 
+        /// <summary>The host refused our ConnectionRequest (e.g. protocol version mismatch).</summary>
         public void HandleConnectionRejected(ulong senderId, ConnectionRejectedPacket packet)
         {
             if (senderId != _hostId) return;
+            Fail($"Host rejected the connection (host protocol={packet.ProtocolVersion}, ours={NetworkManager.ProtocolVersion}). Make sure both players run the same mod version.");
+        }
 
-            // The host explicitly turned us away - stop hammering it with retries.
-            // Without this the connect loop in Update() re-sends ConnectionRequest
-            // every ConnectRetryInterval forever, since _connectPending is otherwise
-            // only cleared on ConnectionAccepted.
+        private void Fail(string reason)
+        {
+            if (_failed) return;
+            _failed = true;
             _connectPending = false;
             IsConnected = false;
-            Debug.LogWarning($"[Client] Connection rejected by host {senderId} (host protocol={packet.ProtocolVersion}, local={NetworkManager.ProtocolVersion}). Halting connection attempts.");
+            Debug.LogWarning("[Client] Connection failed: " + reason);
+
+            var handler = OnConnectionFailed;
+            if (handler != null) handler(reason);
         }
 
         public void Shutdown()
@@ -99,6 +123,7 @@ namespace GungeonTogether.Networking
 
         public void Disconnect()
         {
+            _connectPending = false;
             if (IsConnected)
             {
                 SendPacket(_hostId, new DisconnectPacket(), reliable: true);

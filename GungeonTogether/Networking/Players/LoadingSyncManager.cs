@@ -29,21 +29,11 @@ namespace GungeonTogether.Networking.Sync
         {
             if (!NetworkManager.Instance.IsHost) return;
 
-            // Detect loading state via GameManager or SceneManager
-            var gm = ETGReflectionHelper.GetGameManager();
-            if (gm == null) return;
-
-            // ETG might have a property "IsLoading" or "Loading"
-            var loadingProp = gm.GetType().GetProperty("IsLoading", BindingFlags.Public | BindingFlags.Instance);
-            if (loadingProp != null)
-            {
-                _isLoading = (bool)loadingProp.GetValue(gm, null);
-            }
-            else
-            {
-                // Fallback: check if scene is changing
-                _isLoading = UnityEngine.SceneManagement.SceneManager.GetActiveScene().isLoaded; // not reliable
-            }
+            // GameManager.IsLoadingLevel is the game's real flag. (This used to look for
+            // a property called "IsLoading", which doesn't exist, and fell back to
+            // SceneManager.GetActiveScene().isLoaded - true whenever ANY scene is loaded -
+            // so the host reported "loading" permanently.)
+            _isLoading = ETGReflectionHelper.IsLoadingLevel();
 
             if (_isLoading != _wasLoading)
             {

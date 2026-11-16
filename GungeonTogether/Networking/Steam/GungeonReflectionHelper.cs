@@ -241,25 +241,42 @@ namespace GungeonTogether.Networking
             _loadFloorMethod.Invoke(gm, new object[] { floorIndex });
         }
 
+        //public void LoadNextLevel(LevelBuilder.LevelType levelType, int seed, bool usePreviousSave = false)
+
         public static void TeleportToPosition(Vector2 position, float rotation)
         {
             var gm = GetGameManager();
             if (gm == null) return;
-            if (_primaryPlayerProperty != null)
+            if (_primaryPlayerProperty == null) return;
+
+            var player = _primaryPlayerProperty.GetValue(gm, null);
+            if (player == null) return;
+
+            // Preferred: the game's own warp, which also moves the SpeculativeRigidbody
+            // (setting transform.position alone gets overwritten by physics next frame).
+            var pc = player as PlayerController;
+            if (pc != null)
             {
-                var player = _primaryPlayerProperty.GetValue(gm, null);
-                if (player != null)
+                try
                 {
-                    var transformProp = player.GetType().GetProperty("transform");
-                    if (transformProp != null)
-                    {
-                        var t = transformProp.GetValue(player, null) as Transform;
-                        if (t != null)
-                        {
-                            t.position = new Vector3(position.x, position.y, 0f);
-                            t.rotation = Quaternion.Euler(0f, 0f, rotation);
-                        }
-                    }
+                    pc.WarpToPoint(position, false, false);
+                    return;
+                }
+                catch (Exception e)
+                {
+                    UnityEngine.Debug.LogWarning($"[ETGReflection] WarpToPoint failed, falling back to transform: {e.Message}");
+                }
+            }
+
+            // Fallback: raw transform move.
+            var transformProp = player.GetType().GetProperty("transform");
+            if (transformProp != null)
+            {
+                var t = transformProp.GetValue(player, null) as Transform;
+                if (t != null)
+                {
+                    t.position = new Vector3(position.x, position.y, 0f);
+                    t.rotation = Quaternion.Euler(0f, 0f, rotation);
                 }
             }
         }
@@ -344,23 +361,14 @@ namespace GungeonTogether.Networking
 
         public static bool LoadLevelByName(string sceneName)
         {
-            var gm = GetGameManager();
-            if (gm == null || string.IsNullOrEmpty(sceneName)) return false;
-            try
-            {
-                var method = gm.GetType().GetMethod("LoadCustomLevel", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
-                if (method != null)
-                {
-                    method.Invoke(gm, new object[] { sceneName });
-                    return true;
-                }
-                UnityEngine.Debug.LogWarning("[ETGReflection] LoadCustomLevel(string) not found on GameManager");
-            }
+            // Validates the name against the game's own level lists first:
+            // GameManager.LoadCustomLevel hangs the game on unknown names.
+            try { return GungeonLevels.FollowTo(sceneName); }
             catch (Exception e)
             {
                 UnityEngine.Debug.LogError($"[ETGReflection] LoadLevelByName({sceneName}) failed: {e.Message}");
+                return false;
             }
-            return false;
         }
 
         // ---- Enemies ----

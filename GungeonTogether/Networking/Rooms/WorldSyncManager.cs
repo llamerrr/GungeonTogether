@@ -1,10 +1,21 @@
 using UnityEngine;
 using GungeonTogether.Networking;
 using GungeonTogether.Networking.Packets;
-using System.Collections;
 
 namespace GungeonTogether.Networking.Sync
 {
+    /// <summary>
+    /// Host -> client world state (foyer/floor/room + host position).
+    ///
+    /// Two rules this class now enforces:
+    ///  1. The host only broadcasts when the foyer/floor/ROOM changes. Position is
+    ///     carried in the packet but is never what triggers a send. (Previously the
+    ///     host broadcast a reliable packet on every movement step.)
+    ///  2. The client is placed at the host's position only ONCE per level: after
+    ///     joining, and after each level load. (Previously every packet teleported
+    ///     the client, pinning it to the host.) Level changes themselves are owned
+    ///     by LevelSyncManager - this class never loads floors.
+    /// </summary>
     public class WorldSyncManager : MonoBehaviour
     {
         private static WorldSyncManager _instance;
@@ -22,112 +33,122 @@ namespace GungeonTogether.Networking.Sync
             }
         }
 
-        private string _lastWorldState = ""; // string cache to detect changes
+        // If the host's packet never matches our floor (e.g. floor index mismatch),
+        // place the client anyway after this long rather than leaving it stranded.
+        private const float PlacementFallbackSeconds = 10f;
+        private const float PlacementCheckInterval = 0.25f;
+
+        // Host state
+        private string _lastWorldState = "";
+
+        // Client state
+        private WorldStatePacket _lastReceived;
+        private bool _needsPlacement = true;
+        private float _placementRequestedAt;
+        private float _nextPlacementCheck;
 
         private void Awake()
         {
             ETGReflectionHelper.Initialise();
+            _placementRequestedAt = Time.realtimeSinceStartup;
         }
 
         private void Update()
         {
-            if (!NetworkManager.Instance.IsHost && !NetworkManager.Instance.IsClient) return;
-
-            if (NetworkManager.Instance.IsHost)
+            var net = NetworkManager.Instance;
+            if (net.IsHost)
             {
                 SyncHostWorldState();
             }
+            else if (net.IsClient && _needsPlacement && _lastReceived != null)
+            {
+                if (Time.realtimeSinceStartup < _nextPlacementCheck) return;
+                _nextPlacementCheck = Time.realtimeSinceStartup + PlacementCheckInterval;
+                TryPlace();
+            }
         }
+
+        // ------------------------------------------------------------------
+        // Host
+        // ------------------------------------------------------------------
 
         private void SyncHostWorldState()
         {
             var gm = ETGReflectionHelper.GetGameManager();
             if (gm == null) return;
+            if (NetworkManager.Instance.Host == null) return;
 
             bool isFoyer = ETGReflectionHelper.IsInFoyer();
             int floorIndex = ETGReflectionHelper.GetCurrentFloorIndex();
             string roomId = ETGReflectionHelper.GetCurrentRoomIdentifier();
+
+            // Position is deliberately NOT part of the change key.
+            string key = isFoyer + "|" + floorIndex + "|" + roomId;
+            if (key == _lastWorldState) return;
+            _lastWorldState = key;
+
             Vector3 pos = ETGReflectionHelper.GetPlayerPosition();
             float rot = ETGReflectionHelper.GetPlayerRotation();
 
-            // Build a unique string representing the state
-            string currentState = $"{isFoyer}|{floorIndex}|{roomId}|{pos.x:F2}|{pos.y:F2}";
+            Debug.Log("[WorldSync] Host world changed: isFoyer=" + isFoyer + ", floor=" + floorIndex + ", room=" + roomId);
 
-            if (currentState != _lastWorldState)
+            var packet = new WorldStatePacket
             {
-                _lastWorldState = currentState;
-                Debug.Log($"[WorldSync] Host world state changed: isFoyer={isFoyer}, floor={floorIndex}, room={roomId}, pos={pos}");
-
-                var packet = new WorldStatePacket
-                {
-                    IsFoyer = isFoyer,
-                    FloorIndex = floorIndex,
-                    RoomIdentifier = roomId,
-                    Position = new Vector2(pos.x, pos.y),
-                    Rotation = rot
-                };
-                NetworkManager.Instance.Host.Broadcast(packet, reliable: true);
-            }
+                IsFoyer = isFoyer,
+                FloorIndex = floorIndex,
+                RoomIdentifier = roomId,
+                Position = new Vector2(pos.x, pos.y),
+                Rotation = rot
+            };
+            NetworkManager.Instance.Host.Broadcast(packet, reliable: true);
         }
 
-        // Client applies the world state when packet arrives (handled in NetworkManager)
+        // ------------------------------------------------------------------
+        // Client
+        // ------------------------------------------------------------------
+
+        /// <summary>Called from NetworkManager when a WorldStatePacket arrives.</summary>
         public void ApplyWorldState(WorldStatePacket packet)
         {
-            // If we are loading, delay teleport until done
-            if (LoadingSyncManager.Instance != null && LoadingSyncManager.Instance.IsClientLoading)
-            {
-                Debug.Log("[WorldSync] Client is loading, delaying world state apply.");
-                StartCoroutine(DelayedApply(packet));
-                return;
-            }
-            ApplyNow(packet);
+            _lastReceived = packet;     // always remember the latest host state
+            if (_needsPlacement) TryPlace();
         }
 
-        private IEnumerator DelayedApply(WorldStatePacket packet)
+        /// <summary>
+        /// Called by LevelSyncManager after the client finished loading the host's
+        /// level, so the client gets placed near the host once on the new floor.
+        /// </summary>
+        public void RequestPlacement()
         {
-            while (LoadingSyncManager.Instance.IsClientLoading)
-                yield return new WaitForSeconds(0.1f);
-            ApplyNow(packet);
+            _needsPlacement = true;
+            _placementRequestedAt = Time.realtimeSinceStartup;
         }
 
-        private void ApplyNow(WorldStatePacket packet)
+        /// <summary>Clears all session state (call on connect / disconnect).</summary>
+        public void ResetState()
         {
-            // Level changes are owned by LevelSyncManager - don't teleport while
-            // a level load is being applied or in progress.
-            if (LevelSyncManager.Instance.IsApplyingLevel || ETGReflectionHelper.IsLoadingLevel()) return;
-
-            // If we need to change floor or foyer
-            if (packet.IsFoyer)
-            {
-                if (!ETGReflectionHelper.IsInFoyer())
-                {
-                    ETGReflectionHelper.TeleportToFoyer();
-                    StartCoroutine(SetPositionAfterDelay(packet.Position, packet.Rotation, 0.5f));
-                }
-                else
-                {
-                    ETGReflectionHelper.TeleportToPosition(packet.Position, packet.Rotation);
-                }
-            }
-            else
-            {
-                int currentFloor = ETGReflectionHelper.GetCurrentFloorIndex();
-                if (currentFloor != packet.FloorIndex)
-                {
-                    ETGReflectionHelper.TeleportToFloor(packet.FloorIndex);
-                    StartCoroutine(SetPositionAfterDelay(packet.Position, packet.Rotation, 1.0f));
-                }
-                else
-                {
-                    ETGReflectionHelper.TeleportToPosition(packet.Position, packet.Rotation);
-                }
-            }
+            _lastWorldState = "";
+            _lastReceived = null;
+            _needsPlacement = true;
+            _placementRequestedAt = Time.realtimeSinceStartup;
         }
 
-        private IEnumerator SetPositionAfterDelay(Vector2 pos, float rot, float delay)
+        private void TryPlace()
         {
-            yield return new WaitForSeconds(delay);
-            ETGReflectionHelper.TeleportToPosition(pos, rot);
+            if (_lastReceived == null) return;
+
+            // Never place mid-load.
+            if (LevelSyncManager.Instance.IsApplyingLevel || !GungeonLevels.IsStableGameplayScene()) return;
+
+            bool sameLevel = _lastReceived.IsFoyer == ETGReflectionHelper.IsInFoyer()
+                && (_lastReceived.IsFoyer || _lastReceived.FloorIndex == ETGReflectionHelper.GetCurrentFloorIndex());
+
+            bool timedOut = Time.realtimeSinceStartup - _placementRequestedAt > PlacementFallbackSeconds;
+            if (!sameLevel && !timedOut) return; // wait for a packet from our own level
+
+            _needsPlacement = false;
+            ETGReflectionHelper.TeleportToPosition(_lastReceived.Position, _lastReceived.Rotation);
+            Debug.Log("[WorldSync] Client placed at host position " + _lastReceived.Position + (sameLevel ? "" : " (fallback)"));
         }
     }
 }

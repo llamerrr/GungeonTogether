@@ -1,10 +1,19 @@
+using System.Collections.Generic;
 using UnityEngine;
 using GungeonTogether.Networking.Packets;
 using GungeonTogether.Networking.Steam;
-using System.Reflection;
 
 namespace GungeonTogether.Networking.Sync
 {
+    /// <summary>
+    /// Shares each player's vitals (health/armor/ammo/gun) with everyone else.
+    ///
+    /// Every peer sends its OWN state: the host broadcasts, clients send to the
+    /// host, and the host relays to the other clients. Received state is stored
+    /// per remote player (for HUDs, name plates, revive logic, etc.) and is
+    /// NEVER written into the local player. (Previously a client applied the
+    /// host's health/armor/gun onto its own player.)
+    /// </summary>
     public class PlayerSyncManager : MonoBehaviour
     {
         private static PlayerSyncManager _instance;
@@ -25,6 +34,29 @@ namespace GungeonTogether.Networking.Sync
         private float _lastSyncTime = 0f;
         private const float SYNC_INTERVAL = 0.5f;
 
+        private readonly Dictionary<ulong, PlayerStatePacket> _remoteStates = new Dictionary<ulong, PlayerStatePacket>();
+        private readonly Dictionary<ulong, float> _remoteStateTimes = new Dictionary<ulong, float>();
+
+        /// <summary>Latest known vitals for every remote player, keyed by Steam ID.</summary>
+        public IEnumerable<KeyValuePair<ulong, PlayerStatePacket>> RemoteStates { get { return _remoteStates; } }
+
+        public bool TryGetRemoteState(ulong playerId, out PlayerStatePacket state)
+        {
+            return _remoteStates.TryGetValue(playerId, out state);
+        }
+
+        /// <summary>Same, plus how many seconds ago that state arrived.</summary>
+        public bool TryGetRemoteState(ulong playerId, out PlayerStatePacket state, out float ageSeconds)
+        {
+            ageSeconds = float.MaxValue;
+            if (!_remoteStates.TryGetValue(playerId, out state)) return false;
+
+            float receivedAt;
+            if (_remoteStateTimes.TryGetValue(playerId, out receivedAt))
+                ageSeconds = Time.time - receivedAt;
+            return true;
+        }
+
         private void Awake()
         {
             ETGReflectionHelper.Initialise();
@@ -32,100 +64,69 @@ namespace GungeonTogether.Networking.Sync
 
         private void Update()
         {
-            if (!NetworkManager.Instance.IsHost && !NetworkManager.Instance.IsClient) return;
+            var net = NetworkManager.Instance;
 
-            if (NetworkManager.Instance.IsHost)
-            {
-                if (Time.time - _lastSyncTime > SYNC_INTERVAL)
-                {
-                    _lastSyncTime = Time.time;
-                    BroadcastPlayerState();
-                }
-            }
+            bool isHost = net.IsHost && net.Host != null;
+            bool isClient = net.IsClient && net.Client != null && net.Client.IsConnected;
+            if (!isHost && !isClient) return;
+
+            if (Time.time - _lastSyncTime <= SYNC_INTERVAL) return;
+            _lastSyncTime = Time.time;
+
+            var packet = BuildLocalState();
+            if (packet == null) return;
+
+            if (isHost)
+                net.Host.Broadcast(packet, reliable: false);
+            else
+                net.Client.SendPacket(0, packet, reliable: false); // 0 => host
         }
 
-        private void BroadcastPlayerState()
+        private PlayerStatePacket BuildLocalState()
         {
             var gm = ETGReflectionHelper.GetGameManager();
-            if (gm == null) return;
+            if (gm == null) return null;
 
             ulong localId = SteamReflectionHelper.GetLocalSteamId();
-            float health = ETGReflectionHelper.GetPlayerHealth();
-            float maxHealth = ETGReflectionHelper.GetPlayerMaxHealth();
-            float armor = ETGReflectionHelper.GetPlayerArmor();
-            float maxArmor = ETGReflectionHelper.GetPlayerMaxArmor();
-            int ammo = ETGReflectionHelper.GetPlayerAmmo();
-            int maxAmmo = ETGReflectionHelper.GetPlayerMaxAmmo();
-            int gunIndex = ETGReflectionHelper.GetPlayerCurrentGunIndex();
-            string activeItem = ETGReflectionHelper.GetActiveItemName();
+            if (localId == 0) return null;
 
-            var packet = new PlayerStatePacket
+            return new PlayerStatePacket
             {
                 PlayerId = localId,
-                Health = health,
-                MaxHealth = maxHealth,
-                Armor = armor,
-                MaxArmor = maxArmor,
-                Ammo = ammo,
-                MaxAmmo = maxAmmo,
-                CurrentGunIndex = gunIndex,
-                ActiveItemName = activeItem
+                Health = ETGReflectionHelper.GetPlayerHealth(),
+                MaxHealth = ETGReflectionHelper.GetPlayerMaxHealth(),
+                Armor = ETGReflectionHelper.GetPlayerArmor(),
+                MaxArmor = ETGReflectionHelper.GetPlayerMaxArmor(),
+                Ammo = ETGReflectionHelper.GetPlayerAmmo(),
+                MaxAmmo = ETGReflectionHelper.GetPlayerMaxAmmo(),
+                CurrentGunIndex = ETGReflectionHelper.GetPlayerCurrentGunIndex(),
+                ActiveItemName = ETGReflectionHelper.GetActiveItemName()
             };
-
-            NetworkManager.Instance.Host.Broadcast(packet, reliable: false);
         }
 
-        // Client apply
+        /// <summary>
+        /// Stores another player's vitals. Used on clients (from the host) and on
+        /// the host (from clients, via HostController.HandlePlayerState).
+        /// </summary>
         public void ApplyPlayerState(PlayerStatePacket packet)
         {
-            // Only apply if it's not our own player (host syncs, we are client)
-            ulong local = SteamReflectionHelper.GetLocalSteamId();
-            if (packet.PlayerId == local) return;
+            if (packet == null) return;
+            if (packet.PlayerId == SteamReflectionHelper.GetLocalSteamId()) return; // never our own
 
-            Debug.Log($"[PlayerSync] Applying state for {packet.PlayerId}: health={packet.Health}, armor={packet.Armor}, gun={packet.CurrentGunIndex}");
-
-            // For now, we only sync the local client's player? Actually we want to sync remote players too.
-            // But we don't have remote player controllers yet. We'll just apply to local player for testing.
-            // In a full implementation, you'd apply to the remote player objects.
-            // For simplicity, we'll set the local player's stats to match the host's (since we're client).
-            // However, we should NOT override local player if we are client and we receive from host.
-            // Actually, this packet is broadcast by host to all clients. Clients should apply it to their local player
-            // to sync with host's state.
-            // So if we are client and we receive this packet from host, we set our own player to match.
-            if (NetworkManager.Instance.IsClient)
-            {
-                var player = ETGReflectionHelper.GetPrimaryPlayer();
-                if (player != null)
-                {
-                    // Set health, armor, ammo, etc. via reflection
-                    SetPlayerStats(player, packet);
-                }
-            }
+            _remoteStates[packet.PlayerId] = packet;
+            _remoteStateTimes[packet.PlayerId] = Time.time;
         }
 
-        private void SetPlayerStats(object player, PlayerStatePacket packet)
+        public void ClearRemote(ulong playerId)
         {
-            // Use reflection to set health, armor, ammo, etc.
-            // We need setter properties or fields.
-            // For health: player.Health = packet.Health;
-            // We can use the same properties we read, but use SetValue.
-            var healthProp = player.GetType().GetProperty("Health", BindingFlags.Public | BindingFlags.Instance);
-            if (healthProp != null && healthProp.CanWrite) healthProp.SetValue(player, packet.Health, null);
-            var armorProp = player.GetType().GetProperty("Armor", BindingFlags.Public | BindingFlags.Instance);
-            if (armorProp != null && armorProp.CanWrite) armorProp.SetValue(player, packet.Armor, null);
-            // Similarly for ammo, etc.
-            // For guns, we need to switch to the correct gun index.
-            var gunInvField = player.GetType().GetField("GunInventory", BindingFlags.Public | BindingFlags.Instance);
-            if (gunInvField != null)
-            {
-                var inv = gunInvField.GetValue(player) as System.Collections.IList;
-                if (inv != null && packet.CurrentGunIndex >= 0 && packet.CurrentGunIndex < inv.Count)
-                {
-                    var gun = inv[packet.CurrentGunIndex];
-                    var currentGunField = player.GetType().GetField("CurrentGun", BindingFlags.Public | BindingFlags.Instance);
-                    if (currentGunField != null) currentGunField.SetValue(player, gun);
-                }
-            }
+            _remoteStates.Remove(playerId);
+            _remoteStateTimes.Remove(playerId);
+        }
+
+        public void ClearAll()
+        {
+            _remoteStates.Clear();
+            _remoteStateTimes.Clear();
         }
     }
 }

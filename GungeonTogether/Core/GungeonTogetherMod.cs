@@ -23,6 +23,9 @@ namespace GungeonTogether.Core
                 GungeonTogether.Systems.Logging.Logger.Initialise(base.Logger);
                 Logger.LogInfo("Gungeon Together starting...");
 
+                ModConfig.Init(Config);
+                Watchdog.Start();
+
                 // Initialise Networking
                 NetworkManager.Instance.Initialise();
 
@@ -37,10 +40,19 @@ namespace GungeonTogether.Core
 
                 LevelSyncManager.Instance.gameObject.SetActive(true);
                 EnemySyncManager.Instance.gameObject.SetActive(true);
+                CoopBridge.Instance.gameObject.SetActive(true);
+                EnemyBulletSync.Instance.gameObject.SetActive(true);
+                LevelCheckManager.Instance.gameObject.SetActive(true);
+                ElevatorVoteManager.Instance.gameObject.SetActive(true);
+                ProfileSyncManager.Instance.gameObject.SetActive(true);
+                ScreenHealthMonitor.Instance.gameObject.SetActive(true);
 
                 // Apply Harmony patches (host-authoritative enemy loading)
                 var harmony = new HarmonyLib.Harmony("com.llamerrr.gungeontogether");
                 EnemyPatches.Apply(harmony);
+                CoopPatches.Apply(harmony);
+                ElevatorPatches.Apply(harmony);
+                ProfilePatches.Apply(harmony);
 
                 Logger.LogInfo("Gungeon Together ready.");
             }
@@ -56,7 +68,10 @@ namespace GungeonTogether.Core
         {
             try
             {
-                NetworkManager.Instance.Update();
+                using (Watchdog.Enter("NetworkManager.Update"))
+                {
+                    NetworkManager.Instance.Update();
+                }
                 UIManager.Update();
             }
             catch (System.Exception ex)
